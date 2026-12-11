@@ -22,6 +22,11 @@
 #include <cstdlib>
 #include <dlfcn.h>
 
+// Ort::Half se llamo Ort::Float16_t en versiones recientes de ONNX Runtime
+// (presente en el ORT 1.29 que usa este proyecto). Un solo alias mantiene el
+// codigo legible y hace el cambio de nombre local al plugin.
+using am_half = Ort::Float16_t;
+
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-ai-matting", "en-US")
 
@@ -65,11 +70,20 @@ struct am_filter {
 	// settings
 	std::atomic<int> mode{0};            // 0 transparente, 1 blur
 	std::atomic<double> blur{22.0};
-	std::atomic<double> alpha_gamma{0.75};
-	std::atomic<int> matte_long{512};
-	std::atomic<int> detail_ratio{75};   // downsample_ratio de RVM en porcentaje
+	std::atomic<double> alpha_gamma{1.0};
+	std::atomic<int> matte_long{720};
+	std::atomic<int> detail_ratio{100};  // downsample_ratio de RVM en porcentaje
+	std::atomic<int> latency_mode{0};    // 0 frame emparejado, 1 frame actual
 	uint8_t lut[256];                    // brillo+gamma (UI -> render)
 	std::string model_path;
+
+	// igualacion de luz + limpieza de mascara
+	std::atomic<double> match_speed{0.04};
+	std::atomic<double> match_max_gain{2.0};
+	std::atomic<int> match_interval{1};
+	uint32_t match_tick = 0;             // solo hilo grafico
+	std::atomic<double> mask_contrast{0.0};
+	std::atomic<int> mask_feather{0};
 
 	// onnx (solo el worker lo toca)
 	Ort::Env *env = nullptr;
@@ -78,6 +92,7 @@ struct am_filter {
 	std::vector<Ort::Value> rec;
 	int rec_w = 0, rec_h = 0, rec_ratio = 0;
 	bool ort_ok = false;
+	bool fp16 = false;                   // dtype detectado de la sesion ONNX
 
 	// buffers render-thread
 	std::vector<uint8_t> bgra;           // frame staged+brillo (w*h*4)
@@ -148,10 +163,15 @@ static void rebuild_lut(am_filter *f, double gain, double gamma)
 static void reset_states(am_filter *f)
 {
 	static float zero = 0.f;
+	// Almacenamiento estatico: CreateTensor no copia, solo referencia la memoria.
+	static am_half zero16(0.f);
 	f->rec.clear();
 	for (int i = 0; i < 4; i++) {
 		int64_t shp[4] = {1, 1, 1, 1};
-		f->rec.push_back(Ort::Value::CreateTensor<float>(f->mem, &zero, 1, shp, 4));
+		if (f->fp16)
+			f->rec.push_back(Ort::Value::CreateTensor<am_half>(f->mem, &zero16, 1, shp, 4));
+		else
+			f->rec.push_back(Ort::Value::CreateTensor<float>(f->mem, &zero, 1, shp, 4));
 	}
 	f->rec_w = 0;
 	f->rec_h = 0;
@@ -235,6 +255,20 @@ static void ort_init(am_filter *f)
 			     "up as half a second of lag on the virtual camera. The CUDA provider "
 			     "could not be loaded - see the Troubleshooting section of the README.");
 		}
+		// Un mismo binario acepta rvm_resnet50_fp32.onnx y ..._fp16.onnx:
+		// detectamos el dtype de la primera entrada (src) de la sesion ya creada,
+		// asi funciona igual con provider CUDA que con el fallback CPU.
+		f->fp16 = false;
+		try {
+			Ort::TypeInfo ti = f->session->GetInputTypeInfo(0);
+			f->fp16 = (ti.GetTensorTypeAndShapeInfo().GetElementType() ==
+			           ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+		} catch (const std::exception &e) {
+			blog(LOG_WARNING, "[obs-ai-matting] no se pudo detectar el dtype (%s); "
+			     "asumiendo FLOAT32", e.what());
+		}
+		blog(LOG_INFO, "[obs-ai-matting] input dtype: %s",
+		     f->fp16 ? "FLOAT16" : "FLOAT32");
 		reset_states(f);
 		f->ort_ok = true;
 		blog(LOG_INFO, "[obs-ai-matting] modelo: %s", f->model_path.c_str());
@@ -261,6 +295,31 @@ static void resize_alpha(const float *src, int sw, int sh, float *dst, int dw, i
 	}
 }
 
+// Desenfoque de caja separable sobre el alpha pequeno (pw x ph). r=0: no-op.
+// Solo toca el buffer de alfa: los planos de color se dejan intactos.
+static void box_blur_alpha(std::vector<float> &a, int w, int h, int r)
+{
+	if (r <= 0 || a.size() != (size_t)w * h) return;
+	std::vector<float> tmp(a.size()), dst(a.size());
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			double sum = 0;
+			for (int k = -r; k <= r; k++)
+				sum += a[(size_t)y * w + std::clamp(x + k, 0, w - 1)];
+			tmp[(size_t)y * w + x] = (float)(sum / (2 * r + 1));
+		}
+	}
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			double sum = 0;
+			for (int k = -r; k <= r; k++)
+				sum += tmp[(size_t)std::clamp(y + k, 0, h - 1) * w + x];
+			dst[(size_t)y * w + x] = (float)(sum / (2 * r + 1));
+		}
+	}
+	a.swap(dst);
+}
+
 // corre RVM sobre buf BGRA(W,H) -> out (W*H alpha) + media BGR del sujeto
 // ponderada por alfa (para igualar luz con el fondo). Solo el worker llama esto.
 static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vector<float> &out,
@@ -270,7 +329,7 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 	float sc = (float)ml / std::max(W, H);
 	int mw = std::max(16, ((int)lround(W * sc) / 16) * 16);
 	int mh = std::max(16, ((int)lround(H * sc) / 16) * 16);
-	int ratio_pct = std::clamp(f->detail_ratio.load(), 40, 100);
+	int ratio_pct = std::clamp(f->detail_ratio.load(), 25, 100);
 	// Los estados recurrentes de RVM dependen del tamano espacial. Si cambia la
 	// fuente, la calidad o el detalle, los estados anteriores no son compatibles.
 	if (f->rec_w != mw || f->rec_h != mh || f->rec_ratio != ratio_pct) {
@@ -296,8 +355,20 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 	const char *in_names[6] = {"src","r1i","r2i","r3i","r4i","downsample_ratio"};
 	const char *out_names[5] = {"pha","r1o","r2o","r3o","r4o"};
 
+	// El modelo FP16 espera src y los estados en FLOAT16; downsample_ratio sigue
+	// siendo FLOAT32 en ambos modelos. src16 vive hasta despues de Run().
+	std::vector<am_half> src16;
+	if (f->fp16) {
+		src16.reserve(src.size());
+		for (float v : src) src16.push_back(am_half(v));
+	}
+
 	std::vector<Ort::Value> ins;
-	ins.push_back(Ort::Value::CreateTensor<float>(f->mem, src.data(), src.size(), src_shape, 4));
+	if (f->fp16)
+		ins.push_back(Ort::Value::CreateTensor<am_half>(f->mem, src16.data(), src16.size(),
+		                                               src_shape, 4));
+	else
+		ins.push_back(Ort::Value::CreateTensor<float>(f->mem, src.data(), src.size(), src_shape, 4));
 	for (int i = 0; i < 4; i++) ins.push_back(std::move(f->rec[i]));
 	ins.push_back(Ort::Value::CreateTensor<float>(f->mem, &dsr, 1, dsr_shape, 1));
 
@@ -305,11 +376,24 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 		auto outs = f->session->Run(Ort::RunOptions{nullptr}, in_names, ins.data(), 6, out_names, 5);
 		auto shp = outs[0].GetTensorTypeAndShapeInfo().GetShape();
 		int ph = (int)shp[2], pw = (int)shp[3];
-		const float *pha = outs[0].GetTensorData<float>();
+		const float *pha = nullptr;
+		std::vector<float> pha_f;  //Conversion FP16 -> float, con vida suficiente.
+		if (f->fp16) {
+			const am_half *pha16 = outs[0].GetTensorData<am_half>();
+			pha_f.resize((size_t)pw * ph);
+			for (size_t i = 0; i < pha_f.size(); i++) pha_f[i] = pha16[i].ToFloat();
+			pha = pha_f.data();
+		} else {
+			pha = outs[0].GetTensorData<float>();
+		}
 		double ag = f->alpha_gamma.load();
+		float mc = (float)f->mask_contrast.load();
 		std::vector<float> small((size_t)pw * ph);
 		for (size_t i = 0; i < small.size(); i++) {
-			float a = std::clamp(pha[i], 0.f, 1.f);
+			float a = pha[i];
+			if (mc > 0.f)
+				a = std::clamp((a - 0.5f) * (1.f + 3.f * mc) + 0.5f, 0.f, 1.f);
+			a = std::clamp(a, 0.f, 1.f);
 			if (ag != 1.0) a = powf(a, (float)ag);
 			small[i] = a;
 		}
@@ -332,6 +416,7 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 			}
 			*fg_weight = (float)(sa / (double)plane);
 		}
+		box_blur_alpha(small, pw, ph, f->mask_feather.load());
 		out.resize((size_t)W * H);
 		resize_alpha(small.data(), pw, ph, out.data(), W, H);
 		f->rec.clear();
@@ -351,8 +436,12 @@ static void worker_loop(am_filter *f)
 			std::unique_lock<std::mutex> lk(f->in_mtx);
 			f->in_cv.wait(lk, [&]{ return f->in_new || f->stop.load(); });
 			if (f->stop.load()) break;
-			local = f->in_bgra; W = f->in_w; H = f->in_h; ts = f->in_ts;
-			f->in_new = false;
+			// Si el render dejo varios frames pendientes mientras inferiamos,
+			// nos quedamos con el mas reciente (bajo el mismo lock, sin esperar).
+			while (f->in_new) {
+				local = f->in_bgra; W = f->in_w; H = f->in_h; ts = f->in_ts;
+				f->in_new = false;
+			}
 		}
 		uint64_t t0 = f->stats_on ? os_gettime_ns() : 0;
 		std::vector<float> alpha;
@@ -490,6 +579,12 @@ static void sample_background(am_filter *f)
 // las suaviza con EMA y hornea las LUTs por canal solo si cambiaron.
 static void update_auto_gains(am_filter *f, const float fg_mean[3], bool fg_valid)
 {
+	// Intervalo >1: solo recalcula ganancias cada N frames. Las LUTs ya horneadas
+	// se siguen aplicando en am_render cada frame. Con intervalo 1 es identico.
+	int interval = std::clamp(f->match_interval.load(), 1, 30);
+	if (++f->match_tick < (uint32_t)interval) return;
+	f->match_tick = 0;
+
 	float target[3] = {1.f, 1.f, 1.f};
 	if (f->auto_match.load() && f->mode.load() == 0 && f->bg_valid && fg_valid) {
 		auto luma = [](const float m[3]) {  // Rec.709 sobre BGR, gamma-space
@@ -506,13 +601,15 @@ static void update_auto_gains(am_filter *f, const float fg_mean[3], bool fg_vali
 			// que un fondo de color saturado insinue, no tina.
 			float r = std::clamp((f->bg_mean[c] / Yb) /
 					     std::max(fg_mean[c] / Yf, 0.02f), 0.75f, 1.33f);
-			target[c] = std::clamp(1.f + st * (e * r - 1.f), 0.5f, 2.f);
+			target[c] = std::clamp(1.f + st * (e * r - 1.f), 0.5f,
+			                       (float)f->match_max_gain.load());
 		}
 	}
 	// si esta apagado / falta info, target = identidad -> decaimiento suave
 	bool dirty = false;
+	float spd = (float)f->match_speed.load();
 	for (int c = 0; c < 3; c++) {
-		f->auto_gain[c] += 0.04f * (target[c] - f->auto_gain[c]);  // ~0.5-1 s
+		f->auto_gain[c] += spd * (target[c] - f->auto_gain[c]);  // ~0.5-1 s
 		if (fabsf(f->auto_gain[c] - f->baked_gain[c]) > 0.002f) dirty = true;
 	}
 	if (!dirty) return;  // LUTs congeladas en reposo -> cero shimmer
@@ -535,12 +632,18 @@ static void am_update(void *data, obs_data_t *s)
 	f->mode = (int)obs_data_get_int(s, "mode");
 	f->blur = obs_data_get_double(s, "blur");
 	f->alpha_gamma = obs_data_get_double(s, "alpha_gamma");
-	f->matte_long = (int)obs_data_get_int(s, "quality");
+	f->matte_long = std::clamp((int)obs_data_get_int(s, "quality"), 256, 1440);
 	f->detail_ratio = (int)obs_data_get_int(s, "detail_ratio");
+	f->latency_mode = (int)obs_data_get_int(s, "latency_mode");
+	f->mask_contrast = obs_data_get_double(s, "mask_contrast");
+	f->mask_feather = (int)obs_data_get_int(s, "mask_feather");
 	rebuild_lut(f, obs_data_get_double(s, "gain"), obs_data_get_double(s, "gamma"));
 
 	f->auto_match = obs_data_get_bool(s, "auto_match");
 	f->match_strength = obs_data_get_double(s, "match_strength");
+	f->match_speed = obs_data_get_double(s, "match_speed");
+	f->match_max_gain = obs_data_get_double(s, "match_max_gain");
+	f->match_interval = (int)obs_data_get_int(s, "match_interval");
 	const char *bn = obs_data_get_string(s, "bg_source");
 	{
 		std::lock_guard<std::mutex> lk(f->bg_mtx);
@@ -681,7 +784,11 @@ static void am_render(void *data, gs_effect_t *)
 		if (f->out_w == (int)w && f->out_h == (int)h && !f->out_alpha.empty() &&
 		    f->out_bgra.size() == (size_t)w * h * 4) {
 			alpha = f->out_alpha;
-			render_bgra = f->out_bgra;
+			if (f->latency_mode.load() == 1 &&
+			    f->bgra.size() == (size_t)w * h * 4)
+				render_bgra = f->bgra;  // frame actual: menos retardo, posible smear
+			else
+				render_bgra = f->out_bgra;
 			frame_ts = f->out_ts;
 		}
 		for (int c = 0; c < 3; c++) fg_mean[c] = f->out_fg_mean[c];
@@ -822,6 +929,10 @@ static obs_properties_t *am_props(void *data)
 	obs_property_list_add_int(m, obs_module_text("Mode.Blur"), 1);
 	obs_property_set_modified_callback(m, am_mode_changed);
 	obs_properties_add_float_slider(p, "blur", obs_module_text("BlurStrength"), 4, 60, 1);
+	obs_property_t *lm = obs_properties_add_list(p, "latency_mode", obs_module_text("LatencyMode"),
+			OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(lm, obs_module_text("LatencyMode.Stable"), 0);
+	obs_property_list_add_int(lm, obs_module_text("LatencyMode.LowLatency"), 1);
 	// igualar luz con el fondo (solo modo transparente)
 	obs_properties_add_bool(p, "auto_match", obs_module_text("AutoMatch"));
 	obs_property_t *bl = obs_properties_add_list(p, "bg_source", obs_module_text("BgSource"),
@@ -832,17 +943,16 @@ static obs_properties_t *am_props(void *data)
 	obs_enum_scenes(add_bg_source, &ctx);   // las escenas no salen por enum_sources
 	obs_enum_sources(add_bg_source, &ctx);
 	obs_properties_add_float_slider(p, "match_strength", obs_module_text("MatchStrength"), 0.0, 1.0, 0.05);
+	obs_properties_add_float_slider(p, "match_speed", obs_module_text("MatchSpeed"), 0.005, 0.2, 0.005);
+	obs_properties_add_float_slider(p, "match_max_gain", obs_module_text("MatchMaxGain"), 1.0, 2.0, 0.05);
+	obs_properties_add_int_slider(p, "match_interval", obs_module_text("MatchInterval"), 1, 30, 1);
 	obs_properties_add_float_slider(p, "gain", obs_module_text("Gain"), 0.5, 4.0, 0.05);
 	obs_properties_add_float_slider(p, "gamma", obs_module_text("Gamma"), 0.4, 1.6, 0.05);
-	obs_properties_add_float_slider(p, "alpha_gamma", obs_module_text("AlphaGamma"), 0.4, 1.5, 0.05);
-	obs_property_t *q = obs_properties_add_list(p, "quality", obs_module_text("Quality"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(q, obs_module_text("Quality.Fast"), 384);
-	obs_property_list_add_int(q, obs_module_text("Quality.Medium"), 512);
-	obs_property_list_add_int(q, obs_module_text("Quality.High"), 720);
-	obs_property_t *d = obs_properties_add_list(p, "detail_ratio", obs_module_text("Detail"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(d, obs_module_text("Detail.Fast"), 40);
-	obs_property_list_add_int(d, obs_module_text("Detail.Balanced"), 75);
-	obs_property_list_add_int(d, obs_module_text("Detail.Max"), 100);
+	obs_properties_add_float_slider(p, "alpha_gamma", obs_module_text("AlphaGamma"), 0.3, 2.0, 0.05);
+	obs_properties_add_float_slider(p, "mask_contrast", obs_module_text("MaskContrast"), 0.0, 1.0, 0.05);
+	obs_properties_add_int_slider(p, "mask_feather", obs_module_text("MaskFeather"), 0, 4, 1);
+	obs_properties_add_int_slider(p, "quality", obs_module_text("Quality"), 256, 1440, 16);
+	obs_properties_add_int_slider(p, "detail_ratio", obs_module_text("Detail"), 25, 100, 1);
 	obs_properties_add_path(p, "model_path", obs_module_text("ModelPath"), OBS_PATH_FILE,
 				obs_module_text("ModelFilter"), nullptr);
 	return p;
@@ -854,12 +964,18 @@ static void am_defaults(obs_data_t *s)
 	obs_data_set_default_double(s, "blur", 22);
 	obs_data_set_default_double(s, "gain", 1.0);
 	obs_data_set_default_double(s, "gamma", 1.0);
-	obs_data_set_default_double(s, "alpha_gamma", 0.75);
-	obs_data_set_default_int(s, "quality", 512);
-	obs_data_set_default_int(s, "detail_ratio", 75);
+	obs_data_set_default_double(s, "alpha_gamma", 1.0);
+	obs_data_set_default_int(s, "quality", 720);
+	obs_data_set_default_int(s, "detail_ratio", 100);
+	obs_data_set_default_int(s, "latency_mode", 0);
 	obs_data_set_default_bool(s, "auto_match", false);
 	obs_data_set_default_string(s, "bg_source", "");
 	obs_data_set_default_double(s, "match_strength", 0.7);
+	obs_data_set_default_double(s, "match_speed", 0.04);
+	obs_data_set_default_double(s, "match_max_gain", 2.0);
+	obs_data_set_default_int(s, "match_interval", 1);
+	obs_data_set_default_double(s, "mask_contrast", 0.0);
+	obs_data_set_default_int(s, "mask_feather", 0);
 }
 
 static struct obs_source_info am_info = {};
