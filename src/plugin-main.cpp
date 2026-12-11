@@ -85,6 +85,18 @@ struct am_filter {
 	std::atomic<double> mask_contrast{0.0};
 	std::atomic<int> mask_feather{0};
 
+	// foco: elegir un sujeto con clic y seguirlo (desactivado por defecto)
+	std::atomic<bool> focus_enabled{false};
+	std::atomic<int> focus_x{50}, focus_y{50};   // porcentaje del frame
+	std::atomic<int> focus_margin{8};            // dilatacion en px de alpha pequeno
+	std::atomic<uint32_t> focus_version{0};      // cambia al mover el punto o activar
+	float track_x = 0.5f, track_y = 0.5f;        // solo worker
+	uint32_t seen_version = 0;
+	bool tracking = false;
+	bool no_fg_logged = false;                   // diagnostico "sin foreground" por version
+	int last_fx = -1, last_fy = -1;              // solo hilo de UI (bookkeeping)
+	bool last_focus = false;
+
 	// onnx (solo el worker lo toca)
 	Ort::Env *env = nullptr;
 	Ort::Session *session = nullptr;
@@ -320,6 +332,126 @@ static void box_blur_alpha(std::vector<float> &a, int w, int h, int r)
 	a.swap(dst);
 }
 
+// Aísla al sujeto bajo el punto focal: componente conectado + dilatacion suave.
+// Solo el worker lo llama, sobre el alpha pequeno (pw x ph). OFF = no-op.
+static void apply_focus_lock(am_filter *f, std::vector<float> &small, int pw, int ph)
+{
+	if (!f->focus_enabled.load() || pw <= 0 || ph <= 0) return;
+
+	uint32_t version = f->focus_version.load();
+	if (version != f->seen_version) {
+		f->track_x = std::clamp(f->focus_x.load() / 100.0f, 0.f, 1.f);
+		f->track_y = std::clamp(f->focus_y.load() / 100.0f, 0.f, 1.f);
+		f->tracking = false;
+		f->no_fg_logged = false;
+		f->seen_version = version;
+	}
+
+	int tx = std::clamp((int)(f->track_x * pw), 0, pw - 1);
+	int ty = std::clamp((int)(f->track_y * ph), 0, ph - 1);
+	const float threshold = 0.35f;
+	const size_t n = (size_t)pw * ph;
+	const int max_r = std::max(8, std::min(pw, ph) / 12);
+
+	// Busca en anillos cuadrados expandiendose desde el punto seguido.
+	int sx = -1, sy = -1;
+	for (int r = 0; r <= max_r && sx < 0; r++) {
+		for (int dy = -r; dy <= r && sx < 0; dy++) {
+			for (int dx = -r; dx <= r; dx++) {
+				if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
+				int x = tx + dx, y = ty + dy;
+				if (x < 0 || y < 0 || x >= pw || y >= ph) continue;
+				if (small[(size_t)y * pw + x] >= threshold) { sx = x; sy = y; break; }
+			}
+		}
+	}
+	if (sx < 0) {
+		// Fuera del anillo: toma el pixel de foreground mas cercano de todo el
+		// frame (distancia al cuadrado). Con '<' estricto gana el menor indice.
+		long long best = -1;
+		for (int y = 0; y < ph; y++) {
+			for (int x = 0; x < pw; x++) {
+				size_t i = (size_t)y * pw + x;
+				if (small[i] < threshold) continue;
+				long long dx = x - tx, dy = y - ty;
+				long long d = dx * dx + dy * dy;
+				if (best < 0 || d < best) { best = d; sx = x; sy = y; }
+			}
+		}
+	}
+	if (sx < 0) {
+		// Ni un solo pixel sobre el umbral en todo el frame.
+		if (f->stats_on && !f->no_fg_logged)
+			blog(LOG_INFO, "[obs-ai-matting] focus: no foreground near focal point");
+		f->no_fg_logged = true;
+		return;  // no tocar small
+	}
+
+	// BFS 4-conectado desde la semilla, con centroide ponderado por alfa.
+	std::vector<uint8_t> visited(n, 0);
+	std::vector<int> q, selected;
+	q.reserve(n);
+	selected.reserve(std::min<size_t>(n, 4096));
+	double wsum = 0, cx = 0, cy = 0;
+	int seed = (size_t)sy * pw + sx;
+	visited[seed] = 1;
+	q.push_back(seed);
+	for (size_t head = 0; head < q.size(); head++) {
+		int idx = q[head];
+		selected.push_back(idx);
+		int x = idx % pw, y = idx / pw;
+		float a = small[idx];
+		wsum += a; cx += a * x; cy += a * y;
+		const int nb[4] = {x > 0 ? idx - 1 : -1, x + 1 < pw ? idx + 1 : -1,
+		                   y > 0 ? idx - pw : -1, y + 1 < ph ? idx + pw : -1};
+		for (int j = 0; j < 4; j++) {
+			int ni = nb[j];
+			if (ni >= 0 && !visited[ni] && small[ni] >= threshold) {
+				visited[ni] = 1;
+				q.push_back(ni);
+			}
+		}
+	}
+	if (selected.size() < (size_t)std::max(8, pw * ph / 2000)) return;
+
+	// Dilatacion cuadrada (Chebyshev) separable: O(pw*ph*margin) en vez de
+	// O(selected*margin^2). visited marca exactamente los pixeles seleccionados.
+	int margin = std::clamp(f->focus_margin.load(), 1, 24);
+	std::vector<uint8_t> keep_h(n), keep(n);
+	for (int y = 0; y < ph; y++) {
+		size_t row = (size_t)y * pw;
+		for (int x = 0; x < pw; x++) {
+			int x0 = std::max(0, x - margin), x1 = std::min(pw - 1, x + margin);
+			uint8_t v = 0;
+			for (int xx = x0; xx <= x1 && !v; xx++) v = visited[row + xx];
+			keep_h[row + x] = v;
+		}
+	}
+	for (int y = 0; y < ph; y++) {
+		for (int x = 0; x < pw; x++) {
+			int y0 = std::max(0, y - margin), y1 = std::min(ph - 1, y + margin);
+			uint8_t v = 0;
+			for (int yy = y0; yy <= y1 && !v; yy++) v = keep_h[(size_t)yy * pw + x];
+			keep[(size_t)y * pw + x] = v;
+		}
+	}
+	std::vector<float> keepf(n);
+	for (size_t i = 0; i < n; i++) keepf[i] = keep[i] ? 1.f : 0.f;
+	box_blur_alpha(keepf, pw, ph, std::max(1, margin / 2));
+	for (size_t i = 0; i < n; i++) small[i] *= keepf[i];
+
+	if (wsum > 0) {
+		f->track_x = std::clamp(f->track_x + 0.25f * ((float)(cx / wsum) / pw - f->track_x),
+		                        0.f, 1.f);
+		f->track_y = std::clamp(f->track_y + 0.25f * ((float)(cy / wsum) / ph - f->track_y),
+		                        0.f, 1.f);
+	}
+	if (f->stats_on && !f->tracking)
+		blog(LOG_INFO, "[obs-ai-matting] focus lock: x=%.3f y=%.3f area=%zu",
+		     f->track_x, f->track_y, selected.size());
+	f->tracking = true;
+}
+
 // corre RVM sobre buf BGRA(W,H) -> out (W*H alpha) + media BGR del sujeto
 // ponderada por alfa (para igualar luz con el fondo). Solo el worker llama esto.
 static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vector<float> &out,
@@ -397,6 +529,7 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 			if (ag != 1.0) a = powf(a, (float)ag);
 			small[i] = a;
 		}
+		apply_focus_lock(f, small, pw, ph);
 		// media BGR del sujeto sobre los buffers pequenos ya existentes (barato).
 		// Alfa continuo como peso: mas estable que un umbral duro con el pelo.
 		if (pw == mw && ph == mh) {
@@ -637,6 +770,19 @@ static void am_update(void *data, obs_data_t *s)
 	f->latency_mode = (int)obs_data_get_int(s, "latency_mode");
 	f->mask_contrast = obs_data_get_double(s, "mask_contrast");
 	f->mask_feather = (int)obs_data_get_int(s, "mask_feather");
+
+	bool focus = obs_data_get_bool(s, "focus_enabled");
+	int fx = (int)obs_data_get_int(s, "focus_x");
+	int fy = (int)obs_data_get_int(s, "focus_y");
+	f->focus_margin = (int)obs_data_get_int(s, "focus_margin");
+	f->focus_enabled = focus;
+	f->focus_x = fx;
+	f->focus_y = fy;
+	if (focus != f->last_focus || fx != f->last_fx || fy != f->last_fy) {
+		f->last_focus = focus; f->last_fx = fx; f->last_fy = fy;
+		f->focus_version++;   // worker re-seeka desde el nuevo punto
+	}
+
 	rebuild_lut(f, obs_data_get_double(s, "gain"), obs_data_get_double(s, "gamma"));
 
 	f->auto_match = obs_data_get_bool(s, "auto_match");
@@ -920,6 +1066,20 @@ static bool am_mode_changed(obs_properties_t *props, obs_property_t *, obs_data_
 	return true;
 }
 
+static bool am_clear_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	auto *f = static_cast<am_filter *>(data);
+	if (f && f->context) {
+		obs_data_t *s = obs_source_get_settings(f->context);
+		if (s) {
+			obs_data_set_bool(s, "focus_enabled", false);
+			obs_source_update(f->context, s);
+			obs_data_release(s);
+		}
+	}
+	return false;
+}
+
 static obs_properties_t *am_props(void *data)
 {
 	auto *f = static_cast<am_filter *>(data);
@@ -953,6 +1113,12 @@ static obs_properties_t *am_props(void *data)
 	obs_properties_add_int_slider(p, "mask_feather", obs_module_text("MaskFeather"), 0, 4, 1);
 	obs_properties_add_int_slider(p, "quality", obs_module_text("Quality"), 256, 1440, 16);
 	obs_properties_add_int_slider(p, "detail_ratio", obs_module_text("Detail"), 25, 100, 1);
+	obs_properties_add_bool(p, "focus_enabled", obs_module_text("FocusEnabled"));
+	obs_properties_add_int_slider(p, "focus_x", obs_module_text("FocusX"), 0, 100, 1);
+	obs_properties_add_int_slider(p, "focus_y", obs_module_text("FocusY"), 0, 100, 1);
+	obs_properties_add_int_slider(p, "focus_margin", obs_module_text("FocusMargin"), 1, 24, 1);
+	// add_button2 (no obsoleto) pasa f como 'priv': add_button pasaria el property.
+	obs_properties_add_button2(p, "focus_clear", obs_module_text("FocusClear"), am_clear_clicked, f);
 	obs_properties_add_path(p, "model_path", obs_module_text("ModelPath"), OBS_PATH_FILE,
 				obs_module_text("ModelFilter"), nullptr);
 	return p;
@@ -976,6 +1142,10 @@ static void am_defaults(obs_data_t *s)
 	obs_data_set_default_int(s, "match_interval", 1);
 	obs_data_set_default_double(s, "mask_contrast", 0.0);
 	obs_data_set_default_int(s, "mask_feather", 0);
+	obs_data_set_default_bool(s, "focus_enabled", false);
+	obs_data_set_default_int(s, "focus_x", 50);
+	obs_data_set_default_int(s, "focus_y", 50);
+	obs_data_set_default_int(s, "focus_margin", 8);
 }
 
 static struct obs_source_info am_info = {};

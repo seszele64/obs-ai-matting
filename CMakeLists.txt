@@ -9,6 +9,11 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(OBS REQUIRED libobs)
 pkg_check_modules(ORT REQUIRED libonnxruntime)
 
+# Sin tipo explicito, compilar optimizado (antes caia en un build sin -O).
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
 add_library(obs-ai-matting MODULE src/plugin-main.cpp)
 target_include_directories(obs-ai-matting PRIVATE /usr/include/obs ${OBS_INCLUDE_DIRS} ${ORT_INCLUDE_DIRS})
 target_link_directories(obs-ai-matting PRIVATE ${OBS_LIBRARY_DIRS} ${ORT_LIBRARY_DIRS})
