@@ -12,6 +12,7 @@
 #include <onnxruntime_cxx_api.h>
 #include <vector>
 #include <string>
+#include <memory>
 #include <cmath>
 #include <algorithm>
 #include <thread>
@@ -73,6 +74,10 @@ struct am_filter {
 	std::atomic<double> alpha_gamma{1.0};
 	std::atomic<int> matte_long{720};
 	std::atomic<int> detail_ratio{100};  // downsample_ratio de RVM en porcentaje
+	std::atomic<bool> detail_auto{false}; // dsr = clamp(512/ml, 0.1, 1) (guia RVM)
+	std::atomic<bool> use_fgr{false};     // usar el color de primer plano del modelo
+	std::atomic<int> memory_reset_sec{0}; // reset periodico de estados (0 = off)
+	std::atomic<uint32_t> reset_request{0}; // boton "reset ahora"
 	std::atomic<int> latency_mode{0};    // 0 frame emparejado, 1 frame actual
 	uint8_t lut[256];                    // brillo+gamma (UI -> render)
 	std::string model_path;
@@ -100,11 +105,21 @@ struct am_filter {
 	// onnx (solo el worker lo toca)
 	Ort::Env *env = nullptr;
 	Ort::Session *session = nullptr;
+	std::unique_ptr<Ort::IoBinding> binding;
+	bool cuda_active = false;
+	bool iobinding_ok = true;
 	Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 	std::vector<Ort::Value> rec;
 	int rec_w = 0, rec_h = 0, rec_ratio = 0;
 	bool ort_ok = false;
 	bool fp16 = false;                   // dtype detectado de la sesion ONNX
+	// buffers y contadores del worker (los lee solo el worker)
+	std::vector<float> fgr_small;        // color del modelo en BGR, 3*pw*ph, 0..1
+	int fgr_w = 0, fgr_h = 0;
+	uint64_t dsr_log_ns = 0;             // log de dsr como maximo 1 vez/s
+	uint64_t iobind_log_ns = 0;          // log de "IO binding active" 1 vez/s
+	uint64_t last_reset_ns = 0;
+	uint32_t seen_reset_req = 0;
 
 	// buffers render-thread
 	std::vector<uint8_t> bgra;           // frame staged+brillo (w*h*4)
@@ -122,6 +137,8 @@ struct am_filter {
 	std::mutex out_mtx;
 	std::vector<float> out_alpha;
 	std::vector<uint8_t> out_bgra;       // mismo frame usado para calcular out_alpha
+	std::vector<float> out_fgr;          // BGR 0..1, 3*out_fgr_w*out_fgr_h
+	int out_fgr_w = 0, out_fgr_h = 0;
 	int out_w = 0, out_h = 0;
 
 	// --- instrumentacion (OBS_AI_MATTING_STATS=1) ---
@@ -217,6 +234,9 @@ static bool preload_cudnn()
 
 static void ort_init(am_filter *f)
 {
+	// El binding guarda una referencia a la sesion: hay que soltarlo primero.
+	f->binding.reset();
+	f->cuda_active = false;
 	delete f->session; f->session = nullptr;
 	delete f->env; f->env = nullptr;
 	f->ort_ok = false;
@@ -245,6 +265,7 @@ static void ort_init(am_filter *f)
 				cu.device_id = 0;
 				so.AppendExecutionProvider_CUDA(cu);
 				f->session = new Ort::Session(*f->env, f->model_path.c_str(), so);
+				f->cuda_active = true;
 				blog(LOG_INFO, "[obs-ai-matting] CUDA ON");
 			} catch (const std::exception &e) {
 				delete f->session; f->session = nullptr;
@@ -254,6 +275,7 @@ static void ort_init(am_filter *f)
 		}
 
 		if (!f->session) {
+			f->cuda_active = false;
 			Ort::SessionOptions so;
 			unsigned int threads = std::thread::hardware_concurrency();
 			so.SetIntraOpNumThreads((int)std::clamp(threads, 1u, 8u));
@@ -281,11 +303,17 @@ static void ort_init(am_filter *f)
 		}
 		blog(LOG_INFO, "[obs-ai-matting] input dtype: %s",
 		     f->fp16 ? "FLOAT16" : "FLOAT32");
+		f->binding = std::make_unique<Ort::IoBinding>(*f->session);
+		f->iobinding_ok = true;
+		if (f->cuda_active)
+			blog(LOG_INFO, "[obs-ai-matting] IO binding ON (GPU-resident states)");
 		reset_states(f);
 		f->ort_ok = true;
 		blog(LOG_INFO, "[obs-ai-matting] modelo: %s", f->model_path.c_str());
 	} catch (const std::exception &e) {
 		blog(LOG_ERROR, "[obs-ai-matting] onnx init: %s", e.what());
+		f->binding.reset();
+		f->cuda_active = false;
 		f->ort_ok = false;
 	}
 }
@@ -303,6 +331,31 @@ static void resize_alpha(const float *src, int sw, int sh, float *dst, int dw, i
 			float a = src[y0c*sw+x0c], b = src[y0c*sw+x1c];
 			float c = src[y1c*sw+x0c], d = src[y1c*sw+x1c];
 			dst[y*dw+x] = (a*(1-wx)+b*wx)*(1-wy) + (c*(1-wx)+d*wx)*wy;
+		}
+	}
+}
+
+// Like resize_alpha, pero para 3 planos BGR apilados (src=sw*sh*3 en 0..1,
+// dst=dw*dh*3 en 0..255). Cada plano se interpola igual que la mascara.
+static void resize_planes_bgr(const float *src3, int sw, int sh, float *dst3, int dw, int dh)
+{
+	const size_t splane = (size_t)sw * sh, dplane = (size_t)dw * dh;
+	for (int c = 0; c < 3; c++) {
+		const float *sp = src3 + c * splane;
+		float *dp = dst3 + c * dplane;
+		for (int y = 0; y < dh; y++) {
+			float fy = (y + 0.5f) * sh / dh - 0.5f;
+			int y0 = (int)floorf(fy); float wy = fy - y0;
+			int y0c = std::clamp(y0, 0, sh - 1), y1c = std::clamp(y0 + 1, 0, sh - 1);
+			for (int x = 0; x < dw; x++) {
+				float fx = (x + 0.5f) * sw / dw - 0.5f;
+				int x0 = (int)floorf(fx); float wx = fx - x0;
+				int x0c = std::clamp(x0, 0, sw - 1), x1c = std::clamp(x0 + 1, 0, sw - 1);
+				float a = sp[y0c*sw+x0c], b = sp[y0c*sw+x1c];
+				float cc = sp[y1c*sw+x0c], d = sp[y1c*sw+x1c];
+				dp[(size_t)y*dw+x] = ((a*(1-wx)+b*wx)*(1-wy) +
+				                      (cc*(1-wx)+d*wx)*wy) * 255.f;
+			}
 		}
 	}
 }
@@ -461,14 +514,41 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 	float sc = (float)ml / std::max(W, H);
 	int mw = std::max(16, ((int)lround(W * sc) / 16) * 16);
 	int mh = std::max(16, ((int)lround(H * sc) / 16) * 16);
-	int ratio_pct = std::clamp(f->detail_ratio.load(), 25, 100);
-	// Los estados recurrentes de RVM dependen del tamano espacial. Si cambia la
-	// fuente, la calidad o el detalle, los estados anteriores no son compatibles.
-	if (f->rec_w != mw || f->rec_h != mh || f->rec_ratio != ratio_pct) {
+	// El binding (y la ruta estandar) necesitan siempre 4 estados validos.
+	if (f->rec.size() != 4) reset_states(f);
+
+	// Reset manual (boton) o periodico de la memoria del modelo.
+	uint64_t now = os_gettime_ns();
+	uint32_t req = f->reset_request.load();
+	int reset_sec = f->memory_reset_sec.load();
+	bool do_reset = (req != f->seen_reset_req) ||
+	                (reset_sec > 0 &&
+	                 now - f->last_reset_ns >= (uint64_t)reset_sec * 1000000000ULL);
+	if (do_reset) {
+		reset_states(f);
+		f->seen_reset_req = req;
+		f->last_reset_ns = now;
+		blog(LOG_INFO, "[obs-ai-matting] model memory reset");
+	}
+
+	// Guia oficial RVM: downsample_ratio = 512 / lado_largo, limitado a [0.1, 1].
+	float dsr;
+	if (f->detail_auto.load())
+		dsr = std::clamp(512.0f / (float)ml, 0.1f, 1.0f);
+	else
+		dsr = (float)std::clamp(f->detail_ratio.load(), 25, 100) / 100.0f;
+	int dsr_key = (int)lround(dsr * 100.0f);
+	if (f->stats_on && now - f->dsr_log_ns >= 1000000000ULL) {
+		blog(LOG_INFO, "[obs-ai-matting] downsample_ratio=%.3f key=%d", dsr, dsr_key);
+		f->dsr_log_ns = now;
+	}
+
+	// Los estados recurrentes de RVM dependen del tamano espacial y del dsr.
+	if (f->rec_w != mw || f->rec_h != mh || f->rec_ratio != dsr_key) {
 		reset_states(f);
 		f->rec_w = mw;
 		f->rec_h = mh;
-		f->rec_ratio = ratio_pct;
+		f->rec_ratio = dsr_key;
 	}
 
 	std::vector<float> src((size_t)3 * mw * mh);
@@ -483,9 +563,12 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 		}
 	}
 	int64_t src_shape[4] = {1, 3, mh, mw};
-	float dsr = ratio_pct / 100.0f; int64_t dsr_shape[1] = {1};
+	int64_t dsr_shape[1] = {1};
 	const char *in_names[6] = {"src","r1i","r2i","r3i","r4i","downsample_ratio"};
-	const char *out_names[5] = {"pha","r1o","r2o","r3o","r4o"};
+	const char *out_names5[5] = {"pha","r1o","r2o","r3o","r4o"};
+	const char *out_names6[6] = {"pha","fgr","r1o","r2o","r3o","r4o"};
+	const bool want_fgr = f->use_fgr.load();
+	if (want_fgr) { f->fgr_small.clear(); f->fgr_w = f->fgr_h = 0; }
 
 	// El modelo FP16 espera src y los estados en FLOAT16; downsample_ratio sigue
 	// siendo FLOAT32 en ambos modelos. src16 vive hasta despues de Run().
@@ -495,17 +578,57 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 		for (float v : src) src16.push_back(am_half(v));
 	}
 
-	std::vector<Ort::Value> ins;
-	if (f->fp16)
-		ins.push_back(Ort::Value::CreateTensor<am_half>(f->mem, src16.data(), src16.size(),
-		                                               src_shape, 4));
-	else
-		ins.push_back(Ort::Value::CreateTensor<float>(f->mem, src.data(), src.size(), src_shape, 4));
-	for (int i = 0; i < 4; i++) ins.push_back(std::move(f->rec[i]));
-	ins.push_back(Ort::Value::CreateTensor<float>(f->mem, &dsr, 1, dsr_shape, 1));
+	// Un solo juego de tensores de entrada: BindInput guarda REFERENCIAS, asi
+	// que src_val/dsr_val/f->rec deben vivir hasta despues de Run.
+	Ort::Value src_val = f->fp16
+		? Ort::Value::CreateTensor<am_half>(f->mem, src16.data(), src16.size(), src_shape, 4)
+		: Ort::Value::CreateTensor<float>(f->mem, src.data(), src.size(), src_shape, 4);
+	Ort::Value dsr_val = Ort::Value::CreateTensor<float>(f->mem, &dsr, 1, dsr_shape, 1);
+
+	std::vector<Ort::Value> outs;
+	bool used_binding = false;
+	if (f->cuda_active && f->iobinding_ok && f->binding) {
+		auto &b = *f->binding;
+		Ort::MemoryInfo cuda_mem("Cuda", OrtDeviceAllocator, 0, OrtMemTypeDefault);
+		try {
+			// Los valores CUDA del frame anterior ya se movieron a f->rec:
+			// hay que soltar las referencias antes de volver a enlazar.
+			b.ClearBoundInputs();
+			b.ClearBoundOutputs();
+			b.BindInput("src", src_val);
+			const char *rin[4] = {"r1i", "r2i", "r3i", "r4i"};
+			for (int i = 0; i < 4; i++) b.BindInput(rin[i], f->rec[i]);  // const ref
+			b.BindInput("downsample_ratio", dsr_val);
+			b.BindOutput("pha", f->mem);               // CPU: se lee aqui
+			if (want_fgr) b.BindOutput("fgr", f->mem); // CPU
+			const char *rout[4] = {"r1o", "r2o", "r3o", "r4o"};
+			for (int i = 0; i < 4; i++) b.BindOutput(rout[i], cuda_mem);  // GPU
+			f->session->Run(Ort::RunOptions{nullptr}, b);
+			outs = b.GetOutputValues();
+			used_binding = true;
+			if (f->stats_on && now - f->iobind_log_ns >= 1000000000ULL) {
+				blog(LOG_INFO, "[obs-ai-matting] IO binding active");
+				f->iobind_log_ns = now;
+			}
+		} catch (const std::exception &e) {
+			f->iobinding_ok = false;  // fallback permanente, sigue funcionando
+			blog(LOG_WARNING, "[obs-ai-matting] IO binding failed (%s); using standard path",
+			     e.what());
+			try { b.ClearBoundInputs(); b.ClearBoundOutputs(); } catch (...) {}
+		}
+	}
 
 	try {
-		auto outs = f->session->Run(Ort::RunOptions{nullptr}, in_names, ins.data(), 6, out_names, 5);
+		if (!used_binding) {
+			// Ruta estandar: la misma secuencia de siempre (mueve los estados).
+			std::vector<Ort::Value> ins;
+			ins.push_back(std::move(src_val));
+			for (int i = 0; i < 4; i++) ins.push_back(std::move(f->rec[i]));
+			ins.push_back(std::move(dsr_val));
+			outs = want_fgr
+				? f->session->Run(Ort::RunOptions{nullptr}, in_names, ins.data(), 6, out_names6, 6)
+				: f->session->Run(Ort::RunOptions{nullptr}, in_names, ins.data(), 6, out_names5, 5);
+		}
 		auto shp = outs[0].GetTensorTypeAndShapeInfo().GetShape();
 		int ph = (int)shp[2], pw = (int)shp[3];
 		const float *pha = nullptr;
@@ -518,6 +641,34 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 		} else {
 			pha = outs[0].GetTensorData<float>();
 		}
+
+		// fgr (RGB, 0..1) -> planos BGR del pipeline: 0=B, 1=G, 2=R.
+		if (want_fgr) {
+			auto fshp = outs[1].GetTensorTypeAndShapeInfo().GetShape();
+			int fp = (int)fshp[2], fpw = (int)fshp[3];
+			if (fp == ph && fpw == pw) {
+				const float *fgr = nullptr;
+				std::vector<float> fgr_f;
+				if (f->fp16) {
+					const am_half *f16 = outs[1].GetTensorData<am_half>();
+					fgr_f.resize((size_t)3 * pw * ph);
+					for (size_t i = 0; i < fgr_f.size(); i++) fgr_f[i] = f16[i].ToFloat();
+					fgr = fgr_f.data();
+				} else {
+					fgr = outs[1].GetTensorData<float>();
+				}
+				const size_t plane = (size_t)pw * ph;
+				f->fgr_small.resize(3 * plane);
+				for (size_t i = 0; i < plane; i++) {
+					f->fgr_small[i] = fgr[2 * plane + i];           // B
+					f->fgr_small[plane + i] = fgr[plane + i];       // G
+					f->fgr_small[2 * plane + i] = fgr[i];           // R
+				}
+				f->fgr_w = pw;
+				f->fgr_h = ph;
+			}
+		}
+
 		double ag = f->alpha_gamma.load();
 		float mc = (float)f->mask_contrast.load();
 		std::vector<float> small((size_t)pw * ph);
@@ -553,10 +704,13 @@ static void run_matting(am_filter *f, const uint8_t *buf, int W, int H, std::vec
 		out.resize((size_t)W * H);
 		resize_alpha(small.data(), pw, ph, out.data(), W, H);
 		f->rec.clear();
-		for (int i = 1; i <= 4; i++) f->rec.push_back(std::move(outs[i]));
+		int rec0 = want_fgr ? 2 : 1;
+		for (int i = 0; i < 4; i++) f->rec.push_back(std::move(outs[rec0 + i]));
 	} catch (const std::exception &e) {
 		blog(LOG_ERROR, "[obs-ai-matting] run: %s", e.what());
 		reset_states(f);
+		f->fgr_small.clear();
+		f->fgr_w = f->fgr_h = 0;
 		out.clear();
 	}
 }
@@ -588,7 +742,16 @@ static void worker_loop(am_filter *f)
 			f->out_ts = ts;
 			for (int c = 0; c < 3; c++) f->out_fg_mean[c] = fg_mean[c];
 			f->out_fg_valid = fg_weight > 0.02f;  // <2% de sujeto -> invalido
+			if (f->use_fgr.load()) {
+				f->out_fgr = f->fgr_small;         // vacio si fallo la inferencia
+				f->out_fgr_w = f->fgr_w;
+				f->out_fgr_h = f->fgr_h;
+			}
 			if (f->stats_on) { f->st_infer_ns += os_gettime_ns() - t0; f->st_infer_n++; }
+		} else if (f->use_fgr.load()) {
+			std::lock_guard<std::mutex> lk(f->out_mtx);
+			f->out_fgr.clear();
+			f->out_fgr_w = f->out_fgr_h = 0;
 		}
 	}
 }
@@ -767,6 +930,9 @@ static void am_update(void *data, obs_data_t *s)
 	f->alpha_gamma = obs_data_get_double(s, "alpha_gamma");
 	f->matte_long = std::clamp((int)obs_data_get_int(s, "quality"), 256, 1440);
 	f->detail_ratio = (int)obs_data_get_int(s, "detail_ratio");
+	f->detail_auto = obs_data_get_bool(s, "detail_auto");
+	f->use_fgr = obs_data_get_bool(s, "use_fgr");
+	f->memory_reset_sec = (int)obs_data_get_int(s, "memory_reset_sec");
 	f->latency_mode = (int)obs_data_get_int(s, "latency_mode");
 	f->mask_contrast = obs_data_get_double(s, "mask_contrast");
 	f->mask_feather = (int)obs_data_get_int(s, "mask_feather");
@@ -845,6 +1011,7 @@ static void am_destroy(void *data)
 	if (f->bg_stage) gs_stagesurface_destroy(f->bg_stage);
 	if (f->out_tex) gs_texture_destroy(f->out_tex);
 	obs_leave_graphics();
+	f->binding.reset();  // referencia a la sesion, antes de borrarla
 	delete f->session;
 	delete f->env;
 	delete f;
@@ -921,6 +1088,9 @@ static void am_render(void *data, gs_effect_t *)
 	// máscara anterior sobre el frame actual causaba el rastro al moverse.
 	std::vector<float> alpha;
 	std::vector<uint8_t> render_bgra;
+	std::vector<float> render_fgr;
+	int render_fgr_w = 0, render_fgr_h = 0;
+	const bool use_fgr = f->use_fgr.load();
 	float fg_mean[3] = {0, 0, 0};
 	bool fg_valid = false;
 	uint64_t frame_ts = 0;
@@ -937,6 +1107,11 @@ static void am_render(void *data, gs_effect_t *)
 				render_bgra = f->out_bgra;
 			frame_ts = f->out_ts;
 		}
+		if (use_fgr) {
+			render_fgr = f->out_fgr;
+			render_fgr_w = f->out_fgr_w;
+			render_fgr_h = f->out_fgr_h;
+		}
 		for (int c = 0; c < 3; c++) fg_mean[c] = f->out_fg_mean[c];
 		fg_valid = f->out_fg_valid;
 		if (f->stats_on) {   // vacia los acumuladores del worker (los suma el render)
@@ -951,6 +1126,18 @@ static void am_render(void *data, gs_effect_t *)
 	}
 	if (alpha.empty()) { obs_source_skip_video_filter(f->context); return; } // aún sin máscara
 
+	// Color del modelo a resolucion completa; solo se usa si hay un buffer
+	// coherente con el frame inferido. Con use_fgr off todo esto se omite.
+	const bool fgr_ok = use_fgr && !render_fgr.empty() && render_fgr_w > 0 &&
+	                    render_fgr_h > 0 &&
+	                    render_fgr.size() == (size_t)3 * render_fgr_w * render_fgr_h;
+	std::vector<float> fgr_full;
+	if (fgr_ok) {
+		fgr_full.resize((size_t)3 * w * h);
+		resize_planes_bgr(render_fgr.data(), render_fgr_w, render_fgr_h,
+		                  fgr_full.data(), (int)w, (int)h);
+	}
+
 	// 4b) ganancias del auto-match (EMA + LUTs por canal; identidad si off)
 	update_auto_gains(f, fg_mean, fg_valid);
 
@@ -963,7 +1150,9 @@ static void am_render(void *data, gs_effect_t *)
 		for (size_t i = 0; i < (size_t)w * h; i++) {
 			float a = alpha[i];
 			for (int c = 0; c < 3; c++) {
-				float fg = render_bgra[i*4+c], bg = blurred[i*4+c];
+				float fg = fgr_ok ? fgr_full[(size_t)c * w * h + i]
+				                  : render_bgra[i*4+c];
+				float bg = blurred[i*4+c];
 				outbuf[i*4+c] = (uint8_t)std::clamp(bg + (fg-bg)*a, 0.f, 255.f);
 			}
 			outbuf[i*4+3] = 255;
@@ -973,11 +1162,19 @@ static void am_render(void *data, gs_effect_t *)
 		// misma rama y coste). render_bgra es post-LUT-manual, pre-auto ->
 		// las stats del fg no ven este ajuste (sin bucle de realimentacion).
 		const uint8_t *lb = f->auto_lut[0], *lg = f->auto_lut[1], *lr = f->auto_lut[2];
+		const size_t plane = (size_t)w * h;
 		for (size_t i = 0; i < (size_t)w * h; i++) {
 			float a = alpha[i];
-			outbuf[i*4+0] = (uint8_t)std::clamp(lb[render_bgra[i*4+0]]*a, 0.f, 255.f);
-			outbuf[i*4+1] = (uint8_t)std::clamp(lg[render_bgra[i*4+1]]*a, 0.f, 255.f);
-			outbuf[i*4+2] = (uint8_t)std::clamp(lr[render_bgra[i*4+2]]*a, 0.f, 255.f);
+			// Con use_fgr off, b/g/r son exactamente render_bgra como antes.
+			uint8_t b = fgr_ok ? (uint8_t)std::clamp(fgr_full[i], 0.f, 255.f)
+			                   : render_bgra[i*4+0];
+			uint8_t g = fgr_ok ? (uint8_t)std::clamp(fgr_full[plane + i], 0.f, 255.f)
+			                   : render_bgra[i*4+1];
+			uint8_t r = fgr_ok ? (uint8_t)std::clamp(fgr_full[2*plane + i], 0.f, 255.f)
+			                   : render_bgra[i*4+2];
+			outbuf[i*4+0] = (uint8_t)std::clamp(lb[b]*a, 0.f, 255.f);
+			outbuf[i*4+1] = (uint8_t)std::clamp(lg[g]*a, 0.f, 255.f);
+			outbuf[i*4+2] = (uint8_t)std::clamp(lr[r]*a, 0.f, 255.f);
 			outbuf[i*4+3] = (uint8_t)std::clamp(a*255.f, 0.f, 255.f);
 		}
 	}
@@ -1080,6 +1277,13 @@ static bool am_clear_clicked(obs_properties_t *, obs_property_t *, void *data)
 	return false;
 }
 
+static bool am_reset_clicked(obs_properties_t *, obs_property_t *, void *data)
+{
+	auto *f = static_cast<am_filter *>(data);
+	if (f) f->reset_request++;  // el worker lo consume al iniciar la inferencia
+	return false;
+}
+
 static obs_properties_t *am_props(void *data)
 {
 	auto *f = static_cast<am_filter *>(data);
@@ -1113,6 +1317,11 @@ static obs_properties_t *am_props(void *data)
 	obs_properties_add_int_slider(p, "mask_feather", obs_module_text("MaskFeather"), 0, 4, 1);
 	obs_properties_add_int_slider(p, "quality", obs_module_text("Quality"), 256, 1440, 16);
 	obs_properties_add_int_slider(p, "detail_ratio", obs_module_text("Detail"), 25, 100, 1);
+	obs_properties_add_bool(p, "detail_auto", obs_module_text("DetailAuto"));
+	obs_properties_add_bool(p, "use_fgr", obs_module_text("UseFgr"));
+	obs_properties_add_int_slider(p, "memory_reset_sec", obs_module_text("MemoryResetSec"), 0, 300, 5);
+	obs_properties_add_button2(p, "memory_reset_now", obs_module_text("MemoryResetNow"),
+				   am_reset_clicked, f);
 	obs_properties_add_bool(p, "focus_enabled", obs_module_text("FocusEnabled"));
 	obs_properties_add_int_slider(p, "focus_x", obs_module_text("FocusX"), 0, 100, 1);
 	obs_properties_add_int_slider(p, "focus_y", obs_module_text("FocusY"), 0, 100, 1);
@@ -1133,6 +1342,9 @@ static void am_defaults(obs_data_t *s)
 	obs_data_set_default_double(s, "alpha_gamma", 1.0);
 	obs_data_set_default_int(s, "quality", 720);
 	obs_data_set_default_int(s, "detail_ratio", 100);
+	obs_data_set_default_bool(s, "detail_auto", false);
+	obs_data_set_default_bool(s, "use_fgr", false);
+	obs_data_set_default_int(s, "memory_reset_sec", 0);
 	obs_data_set_default_int(s, "latency_mode", 0);
 	obs_data_set_default_bool(s, "auto_match", false);
 	obs_data_set_default_string(s, "bg_source", "");
